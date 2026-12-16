@@ -22,7 +22,7 @@ object Brain {
         "monitor", "screen", "laptop", "computer", "keyboard", "desk", "table", "furniture", "office", "wall",
         "ceiling", "floor", "door", "shelf", "cable", "text", "font", "paper", "document", "electronic",
         "output device", "display", "television", "peripheral", "mouse", "netbook", "plastic", "room",
-        "interior", "tile", "carpet", "curtain", "rectangle", "technology", "gadget", "wood", "tableware", "box"
+        "interior", "tile", "carpet", "curtain", "rectangle", "technology", "gadget", "wood", "box"
     )
     private val great = listOf(
         "sports car", "supercar", "super car", "luxury", "performance car", "automotive design", "motorcycle",
@@ -30,7 +30,7 @@ object Brain {
         "waterfall", "beach", "sea", "ocean", "lake", "landscape", "flower", "bird", "dog", "cat", "wildlife",
         "horse", "butterfly", "fireworks", "aurora", "glacier", "forest", "statue", "sculpture", "painting",
         "food", "dish", "cuisine", "dessert", "cake", "coffee", "cocktail", "person", "smile", "fashion",
-        "jewellery", "jewelry", "watch", "guitar", "piano", "art", "face", "child", "baby"
+        "jewellery", "jewelry", "watch", "guitar", "piano", "art", "face", "child", "baby", "candle", "vase", "tea", "croissant", "bread", "pastry", "sunglasses", "perfume", "cosmetics", "sneaker", "ceramic", "bouquet", "houseplant", "succulent", "cactus", "fountain", "arch", "lantern", "bicycle", "architecture", "skyscraper", "cupcake", "ice cream", "fruit"
     )
     private val ok = listOf(
         "car", "vehicle", "building", "architecture", "tree", "plant", "sky", "cloud", "water", "bicycle",
@@ -57,10 +57,21 @@ object Brain {
             }
             best = max(best, p * c)
         }
-        return if (boringConf >= 0.6f) min(best, 0.2f) else best     // a screen showing a pretty wallpaper is still a screen
+        val top = labels.maxByOrNull { it.second }
+        val topBoring = top != null && top.second >= 0.5f && hit(boring, top.first.lowercase())
+        return if (topBoring && boringConf >= 0.5f) min(best, 0.2f) else best
     }
 
-    /** True when the labels name a place/scene worth pointing at (sunset, mountains, skyline...). */
+    private val screens = listOf(
+        "monitor", "screen", "screenshot", "display", "television", "laptop", "computer", "electronic",
+        "multimedia", "netbook", "tablet", "gadget", "technology", "web page", "website"
+    )
+
+    /** True when the camera is looking at a screen: those are never worth photographing. */
+    fun screenLike(labels: List<Pair<String, Float>>): Boolean =
+        labels.any { (t, c) -> c >= 0.5f && hit(screens, t.lowercase()) }
+
+    /** Best single label for display. */
     fun topLabel(labels: List<Pair<String, Float>>): String =
         labels.maxByOrNull { it.second }?.first ?: ""
 
@@ -164,7 +175,7 @@ object Brain {
             }
         }
         var best = RectF(0f, 0f, 1f, 1f); var bestS = -1f
-        for (s in floatArrayOf(0.5f, 0.62f, 0.75f, 0.9f)) {
+        for (s in floatArrayOf(0.5f, 0.6f, 0.7f)) {
             val ww = max((w * s).toInt(), 8); val wh = max((h * s).toInt(), 8)
             val stepX = max(1, (w - ww) / 6); val stepY = max(1, (h - wh) / 8)
             var y0 = 0
@@ -201,5 +212,62 @@ object Brain {
             }
         }
         return Pair(best, bestS.coerceIn(0f, 1f))
+    }
+
+    /** Edge energy in the ring around the subject (blurry, clean surroundings = nice depth, Pinterest style). */
+    private fun ringEdge(f: Frame, r: RectF): Float {
+        val a = inside(f, r)
+        val g = inside(f, RectF(r.left - r.width() * 0.4f, r.top - r.height() * 0.4f, r.right + r.width() * 0.4f, r.bottom + r.height() * 0.4f))
+        var sum = 0.0; var n = 0
+        for (y in max(g[1], 1) until min(g[3], f.h - 1)) for (x in max(g[0], 1) until min(g[2], f.w - 1)) {
+            if (x >= a[0] && x < a[2] && y >= a[1] && y < a[3]) continue
+            val i = y * f.w + x
+            val l = 4 * f.gray[i] - f.gray[i - 1] - f.gray[i + 1] - f.gray[i - f.w] - f.gray[i + f.w]
+            sum += (l * l).toDouble(); n++
+        }
+        if (n == 0) return 0.5f
+        return (sqrt(sum / n).toFloat() / 22f).coerceIn(0f, 1f)
+    }
+
+    /** Subject sharper than its background (shallow depth of field). */
+    fun separation(f: Frame, r: RectF): Float = (sharp(f, r) - ringEdge(f, r)).coerceIn(0f, 1f)
+
+    /** Calm, uncluttered background = room for the subject to breathe. */
+    fun clean(f: Frame, r: RectF): Float = (1f - ringEdge(f, r)).coerceIn(0f, 1f)
+
+    /** A single blob that stands out from the background colour (flower, mug, sneaker...). */
+    fun salientBox(f: Frame): RectF? {
+        val w = f.w; val h = f.h
+        var br = 0L; var bg = 0L; var bb = 0L; var n = 0
+        fun add(x: Int, y: Int) { val c = f.px[y * w + x]; br += (c shr 16) and 255; bg += (c shr 8) and 255; bb += c and 255; n++ }
+        for (x in 0 until w) { add(x, 0); add(x, h - 1) }
+        for (y in 0 until h) { add(0, y); add(w - 1, y) }
+        val mr = br / n.toFloat(); val mg = bg / n.toFloat(); val mb = bb / n.toFloat()
+        val d = FloatArray(w * h)
+        var sum = 0f
+        for (i in d.indices) {
+            val c = f.px[i]
+            val dr = ((c shr 16) and 255) - mr; val dg = ((c shr 8) and 255) - mg; val db = (c and 255) - mb
+            d[i] = sqrt(dr * dr + dg * dg + db * db); sum += d[i]
+        }
+        val mean = sum / d.size
+        var v = 0f
+        for (x in d) v += (x - mean) * (x - mean)
+        val std = sqrt(v / d.size)
+        val thr = mean + 0.9f * std
+        var cnt = 0f; var cx = 0f; var cy = 0f
+        for (y in 0 until h) for (x in 0 until w) if (d[y * w + x] > thr) { cnt++; cx += x; cy += y }
+        if (cnt < 0.02f * w * h) return null
+        cx /= cnt; cy /= cnt
+        var sx = 0f; var sy = 0f
+        for (y in 0 until h) for (x in 0 until w) if (d[y * w + x] > thr) { sx += (x - cx) * (x - cx); sy += (y - cy) * (y - cy) }
+        sx = sqrt(sx / cnt); sy = sqrt(sy / cnt)
+        val hw = max(1.8f * sx, w * 0.08f); val hh = max(1.8f * sy, h * 0.08f)
+        val r = RectF(
+            ((cx - hw) / w).coerceIn(0f, 1f), ((cy - hh) / h).coerceIn(0f, 1f),
+            ((cx + hw) / w).coerceIn(0f, 1f), ((cy + hh) / h).coerceIn(0f, 1f)
+        )
+        val area = r.width() * r.height()
+        return if (area < 0.04f || area > 0.55f) null else r
     }
 }

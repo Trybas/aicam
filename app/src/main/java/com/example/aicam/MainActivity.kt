@@ -86,7 +86,6 @@ class MainActivity : AppCompatActivity(), Choreographer.FrameCallback {
 
     @Volatile private var aiOn = false
     @Volatile private var recordingActive = false
-    @Volatile private var meanLuma = 118f
     private var flashOn = false
 
     private var zs: ZoomState? = null
@@ -101,27 +100,25 @@ class MainActivity : AppCompatActivity(), Choreographer.FrameCallback {
     private var haveBox = false
     private var shownBox: RectF? = null
     private var shownLabel = ""
-    private var sceneMode = false
-    private var lastScene = false
     // analyzer thread only:
     private var lastBox: RectF? = null
     private val labeled = ArrayList<Labeled>()
-    private var scenePrior = 0f
-    private var sceneLabel = ""
-    private var sceneT = 0L
+    @Volatile private var scenePrior = 0f
+    @Volatile private var sceneLabel = ""
+    @Volatile private var sceneT = 0L
+    @Volatile private var screenLike = false
+    @Volatile private var labelBusy = false
     private var lastLabelMs = 0L
+    private val labelExec = Executors.newSingleThreadExecutor()
+    private val labeledLock = Any()
 
-    private var filt = 0f
-    private var lastFilt = 0f
     private var lastFrameNs = 0L
-    private var lastEvMs = 0L
-    private var lastEv = 0
 
     private val objDetector by lazy {
         ObjectDetection.getClient(
             ObjectDetectorOptions.Builder()
                 .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
-                .enableMultipleObjects().build()
+                .enableMultipleObjects().enableClassification().build()
         )
     }
     private val labeler by lazy {
@@ -141,7 +138,6 @@ class MainActivity : AppCompatActivity(), Choreographer.FrameCallback {
         window.navigationBarColor = Color.BLACK
         setContentView(R.layout.activity_main)
         preview = findViewById(R.id.preview)
-        preview.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         overlay = findViewById(R.id.overlay)
         flashView = findViewById(R.id.flash)
         flashBtn = findViewById(R.id.flashBtn)
@@ -182,6 +178,7 @@ class MainActivity : AppCompatActivity(), Choreographer.FrameCallback {
     override fun onDestroy() {
         super.onDestroy()
         exec.shutdown()
+        labelExec.shutdown()
     }
 
     override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, g: IntArray) {
@@ -206,12 +203,12 @@ class MainActivity : AppCompatActivity(), Choreographer.FrameCallback {
 
     private fun setAi(on: Boolean) {
         aiOn = on
+        overlay.setActive(on)
         lost = 0; stable = 0
         aiBtn.setBackgroundResource(if (on) R.drawable.bg_circle_yellow else R.drawable.bg_circle_glass)
         aiBtn.setColorFilter(if (on) Color.BLACK else Color.WHITE)
         if (!on) {
             if (!recordingActive) { overlay.setTarget(null); haveBox = false }
-            camera?.cameraControl?.setExposureCompensationIndex(0); lastEv = 0
             if (autoZoomed) { wantZoom = 1f; autoZoomed = false }
         }
     }
@@ -284,7 +281,7 @@ class MainActivity : AppCompatActivity(), Choreographer.FrameCallback {
         if (cam != null && z != null) {
             val hi = max(z.minZoomRatio, min(z.maxZoomRatio, 10f))
             val goal = wantZoom.coerceIn(z.minZoomRatio, hi)
-            curZoom += (goal - curZoom) * (1f - exp(-dt * 1.7f))      // long, soft zoom
+            curZoom += (goal - curZoom) * (1f - exp(-dt * 2.6f))      // starts at once, still smooth
             if (abs(curZoom - lastSentZoom) > 0.002f) {
                 cam.cameraControl.setZoomRatio(curZoom)
                 lastSentZoom = curZoom
@@ -295,7 +292,6 @@ class MainActivity : AppCompatActivity(), Choreographer.FrameCallback {
             shutter.ready = ready
             overlay.setReady(ready)
         }
-        updateFilter(dt)
         overlay.step(dt)
         Choreographer.getInstance().postFrameCallback(this)
     }
@@ -306,36 +302,6 @@ class MainActivity : AppCompatActivity(), Choreographer.FrameCallback {
         if (idx == activePreset) return
         activePreset = idx
         zoomBtns.forEachIndexed { i, tv -> tv.setTextColor(if (i == idx) Color.rgb(255, 214, 10) else Color.WHITE) }
-    }
-
-    private fun brightBoost() = ((118f - meanLuma) * 0.12f).coerceIn(-10f, 12f)
-
-    /** Punchy for subjects; soft, warm "Pinterest film" (lifted shadows, muted colour) for scenes. */
-    private fun colorMatrix(k: Float, scene: Boolean): ColorMatrix {
-        if (scene) {
-            val cm = ColorMatrix().apply { setSaturation(1f - 0.10f * k) }
-            val c = 1f + 0.04f * k
-            val t = (-0.5f * c + 0.5f) * 255f + 14f * k + brightBoost() * k
-            cm.postConcat(ColorMatrix(floatArrayOf(
-                c, 0f, 0f, 0f, t + 6f * k, 0f, c, 0f, 0f, t + 1f * k, 0f, 0f, c, 0f, t - 7f * k, 0f, 0f, 0f, 1f, 0f)))
-            return cm
-        }
-        val cm = ColorMatrix().apply { setSaturation(1f + 0.18f * k) }
-        val c = 1f + 0.10f * k
-        val t = (-0.5f * c + 0.5f) * 255f + brightBoost() * k
-        cm.postConcat(ColorMatrix(floatArrayOf(
-            c, 0f, 0f, 0f, t, 0f, c, 0f, 0f, t, 0f, 0f, c, 0f, t, 0f, 0f, 0f, 1f, 0f)))
-        return cm
-    }
-
-    /** Live look: eases the contrast/colour/brightness boost in while the AI has a subject. */
-    private fun updateFilter(dt: Float) {
-        val target = if (aiOn && haveBox) 1f else 0f
-        filt += (target - filt) * (1f - exp(-dt * 2.2f))
-        if (abs(filt - lastFilt) < 0.01f && sceneMode == lastScene) return
-        lastFilt = filt; lastScene = sceneMode
-        if (filt < 0.02f) { preview.setLayerType(View.LAYER_TYPE_NONE, null); return }
-        preview.setLayerType(View.LAYER_TYPE_HARDWARE, Paint().apply { colorFilter = ColorMatrixColorFilter(colorMatrix(filt, sceneMode)) })
     }
 
     // ---------------------------------------------------------------- AI analysis
@@ -362,17 +328,43 @@ class MainActivity : AppCompatActivity(), Choreographer.FrameCallback {
     private fun labelsOf(bmp: Bitmap): List<Pair<String, Float>> =
         Tasks.await(labeler.process(InputImage.fromBitmap(bmp, 0))).map { it.text to it.confidence }
 
+    /** Instant first guess from the object detector's own category, until the labeller has looked. */
+    private fun provisionalPrior(cat: String?): Float = when (cat) {
+        "Food" -> 0.8f; "Plant" -> 0.7f; "Fashion good" -> 0.7f; "Place" -> 0.75f; "Home good" -> 0.15f; else -> 0.45f
+    }
+
+    /** Labelling runs in the background so the live tracking never waits for it. */
+    private fun submitLabels(jobs: List<Pair<RectF, Bitmap>>, scene: Bitmap?) {
+        labelBusy = true
+        labelExec.execute {
+            try {
+                for ((r, bmp) in jobs) {
+                    val labels = labelsOf(bmp)
+                    synchronized(labeledLock) {
+                        labeled.removeAll { Brain.iou(it.r, r) > 0.5f }
+                        labeled.add(Labeled(RectF(r), Brain.prior(labels), cap(Brain.topLabel(labels)), System.currentTimeMillis()))
+                    }
+                }
+                if (scene != null) {
+                    val labels = labelsOf(scene)
+                    scenePrior = Brain.prior(labels); sceneLabel = cap(Brain.topLabel(labels))
+                    screenLike = Brain.screenLike(labels); sceneT = System.currentTimeMillis()
+                }
+                val n = System.currentTimeMillis()
+                synchronized(labeledLock) { labeled.removeAll { n - it.t > 4000 } }
+            } catch (e: Exception) {
+                // labelling is a bonus; never crash because of it
+            } finally {
+                labelBusy = false
+            }
+        }
+    }
+
     @androidx.annotation.OptIn(ExperimentalGetImage::class)
     private fun analyze(proxy: ImageProxy) {
         try {
             val media = proxy.image
             if (media == null || !(aiOn || recordingActive)) return
-
-            val yBuf = proxy.planes[0].buffer.duplicate()
-            var sum = 0L; var n = 0; var i = 0
-            val lim = yBuf.limit()
-            while (i < lim) { sum += yBuf.get(i).toInt() and 0xFF; n++; i += 97 }
-            meanLuma = sum / max(n, 1).toFloat()
 
             val rot = proxy.imageInfo.rotationDegrees
             val w = (if (rot % 180 == 0) proxy.width else proxy.height).toFloat()
@@ -390,27 +382,30 @@ class MainActivity : AppCompatActivity(), Choreographer.FrameCallback {
             val frame = Frame(up.width, up.height, px)
 
             val faces = Tasks.await(faceDetector.process(img))
-            val objRects = Tasks.await(objDetector.process(img))
-                .map { val b = it.boundingBox; norm(b.left / w, b.top / h, b.right / w, b.bottom / h) }
-                .filter { it.width() * it.height() > 0.004f }
+            val objs = Tasks.await(objDetector.process(img))
+                .map { val b = it.boundingBox; Pair(norm(b.left / w, b.top / h, b.right / w, b.bottom / h), it.labels.firstOrNull()?.text) }
+                .filter { it.first.width() * it.first.height() > 0.004f }
+            val salient = Brain.salientBox(frame)
 
-            // every ~0.45 s: ask the labeller WHAT the best few things are (and what the whole scene is)
-            if (now - lastLabelMs > 450) {
+            // ask the labeller (in the background) what the best candidates really are
+            if (!labelBusy && now - lastLabelMs > 250) {
                 lastLabelMs = now
                 val upFull = Bitmap.createBitmap(full, 0, 0, full.width, full.height, rotM, true)
-                for (r in objRects.sortedByDescending { geom(it) }.take(3)) {
-                    val labels = labelsOf(crop(upFull, r))
-                    labeled.removeAll { Brain.iou(it.r, r) > 0.5f }
-                    labeled.add(Labeled(RectF(r), Brain.prior(labels), cap(Brain.topLabel(labels)), now))
+                val jobs = ArrayList<Pair<RectF, Bitmap>>()
+                val targets = objs.map { it.first }.sortedByDescending { geom(it) }.take(2) + listOfNotNull(salient)
+                for (r in targets) {
+                    val fresh = synchronized(labeledLock) { labeled.any { Brain.iou(it.r, r) > 0.5f && now - it.t < 1500 } }
+                    if (!fresh) jobs.add(Pair(RectF(r), crop(upFull, r)))
                 }
-                if (now - sceneT > 1200) {
-                    val labels = labelsOf(upFull)
-                    scenePrior = Brain.prior(labels); sceneLabel = cap(Brain.topLabel(labels)); sceneT = now
-                }
-                labeled.removeAll { now - it.t > 3000 }
+                val needScene = now - sceneT > 1200
+                if (jobs.isNotEmpty() || needScene) submitLabels(jobs, if (needScene) upFull else null)
             }
 
-            // candidates: faces, labelled objects (boring ones are dropped), and scenic windows
+            val snap = synchronized(labeledLock) { ArrayList(labeled) }
+            fun labelFor(r: RectF) = snap.filter { Brain.iou(it.r, r) > 0.35f && now - it.t < 4000 }
+                .maxByOrNull { Brain.iou(it.r, r) }
+
+            // candidates: faces, objects, a standout blob, and (rarely) a scenic window. Boring ones never get in.
             val cands = ArrayList<Cand>()
             for (f in faces) {
                 val b = f.boundingBox
@@ -418,26 +413,34 @@ class MainActivity : AppCompatActivity(), Choreographer.FrameCallback {
                 val bw = b.width() * 2.2f; val bh = b.height() * 2.8f
                 cands.add(Cand(norm((cx - bw / 2) / w, (cy - bh / 2) / h, (cx + bw / 2) / w, (cy + bh / 2) / h), 0.85f, "Person"))
             }
-            for (r in objRects) {
-                val l = labeled.filter { Brain.iou(it.r, r) > 0.35f && now - it.t < 3000 }
-                    .maxByOrNull { Brain.iou(it.r, r) } ?: continue
-                if (l.prior >= 0.25f) cands.add(Cand(r, l.prior, l.label))
-            }
-            if (scenePrior >= 0.3f && now - sceneT < 3000) {      // not a desk/room: look for an aesthetic framing
-                val (win, aes) = Brain.aesthetic(frame)
-                cands.add(Cand(win, scenePrior, sceneLabel.ifEmpty { "Scene" }, true, aes))
+            if (!screenLike) {
+                for ((r, cat) in objs) {
+                    val l = labelFor(r)
+                    val prior = l?.prior ?: provisionalPrior(cat)
+                    if (prior >= 0.25f) cands.add(Cand(r, prior, l?.label ?: (cat ?: "Subject")))
+                }
+                if (salient != null) {
+                    val l = labelFor(salient)
+                    if (l != null && l.prior >= 0.3f) cands.add(Cand(salient, l.prior, l.label))
+                }
+                if (scenePrior >= 0.3f && now - sceneT < 4000) {
+                    val (win, aes) = Brain.aesthetic(frame)
+                    cands.add(Cand(win, scenePrior, sceneLabel.ifEmpty { "Scene" }, true, aes))
+                }
             }
 
-            // the photographer's eye: label + colour pop + sharpness + composition (+ stick with the last pick)
+            // the photographer's eye (Pinterest taste): subject quality + pop + sharpness + composition
+            // + shallow-depth separation + a clean background (+ stick with the last pick)
             val prev = lastBox
             var best: Cand? = null; var bestS = 0f
             for (c in cands) {
                 var s = if (c.scene) c.aes + 0.1f * c.prior
-                else 0.40f * c.prior + 0.25f * Brain.pop(frame, c.r) + 0.10f * Brain.sharp(frame, c.r) + 0.25f * Brain.composition(c.r)
+                else 0.30f * c.prior + 0.20f * Brain.pop(frame, c.r) + 0.10f * Brain.sharp(frame, c.r) +
+                    0.20f * Brain.composition(c.r) + 0.10f * Brain.separation(frame, c.r) + 0.10f * Brain.clean(frame, c.r)
                 if (prev != null && Brain.iou(c.r, prev) > 0.3f) s += 0.12f
                 if (s > bestS) { bestS = s; best = c }
             }
-            val chosen = if (best != null && bestS >= 0.5f) best else null
+            val chosen = if (best != null && bestS >= (if (best.scene) 0.55f else 0.42f)) best else null
             lastBox = chosen?.r?.let { RectF(it) }
             runOnUiThread { onDetection(chosen?.r, chosen?.label ?: "", chosen?.scene == true, w.toInt(), h.toInt()) }
         } catch (e: Exception) {
@@ -449,7 +452,6 @@ class MainActivity : AppCompatActivity(), Choreographer.FrameCallback {
 
     private fun onDetection(box: RectF?, label: String, isScene: Boolean, w: Int, h: Int) {
         if (!aiOn && !recordingActive) return
-        if (aiOn) adjustExposure()
         val now = System.currentTimeMillis()
         if (box == null) {
             lost++; stable = 0
@@ -460,64 +462,41 @@ class MainActivity : AppCompatActivity(), Choreographer.FrameCallback {
             }
             return
         }
-        lost = 0; haveBox = true; shownLabel = label; sceneMode = isScene
+        lost = 0; haveBox = true; shownLabel = label
         overlay.setSource(w, h)
         overlay.setTarget(box)                                   // box follows the subject, also while recording
 
         val prev = shownBox
-        stable = if (prev != null && Brain.iou(box, prev) > 0.55f) stable + 1 else 0
+        stable = if (prev != null && Brain.iou(box, prev) > 0.5f) stable + 1 else 0
         shownBox = RectF(box)
 
-        // soft auto-zoom only when the phone is pointed steadily at the subject (and not while filming)
-        if (!aiOn || recordingActive || now < manualUntilMs || stable < 3) return
+        // zoom starts right away (only waits for a second matching frame) and fills the screen with the subject
+        if (!aiOn || recordingActive || now < manualUntilMs || stable < 1) return
         val z = zs ?: return
-        val tgtFill = if (isScene) 0.95f else 0.68f
+        val tgtFill = 0.93f
         val fill = min(tgtFill / max(box.width(), 0.01f), tgtFill / max(box.height(), 0.01f))
         val ex = max(max(abs(box.left - 0.5f), abs(box.right - 0.5f)), 0.01f)
         val ey = max(max(abs(box.top - 0.5f), abs(box.bottom - 0.5f)), 0.01f)
-        val fit = min(0.46f / ex, 0.46f / ey)                    // zoom only reaches the centre, keep subject inside
+        val fit = min(0.47f / ex, 0.47f / ey)                    // zoom only reaches the centre, keep subject inside
         val est = (z.zoomRatio * min(fill, fit).coerceIn(0.6f, 6f)).coerceIn(1f, 10f)
-        if (abs(est - wantZoom) / wantZoom > 0.05f) {
-            wantZoom += (est - wantZoom) * 0.3f
+        if (abs(est - wantZoom) / wantZoom > 0.06f) {
+            wantZoom = est                                       // the zoom easing below makes it smooth
             autoZoomed = true
         }
     }
 
-    private fun adjustExposure() {
-        val now = System.currentTimeMillis()
-        if (now - lastEvMs < 600) return
-        lastEvMs = now
-        val cam = camera ?: return
-        val ec = cam.cameraInfo.exposureState
-        if (!ec.isExposureCompensationSupported) return
-        val step = ec.exposureCompensationStep.toFloat()
-        if (step <= 0f) return
-        val evNeeded = ln(118f / max(meanLuma, 8f)) / ln(2f)
-        val idx = (evNeeded / step).roundToInt().coerceIn(ec.exposureCompensationRange.lower, ec.exposureCompensationRange.upper)
-        if (idx != lastEv) { lastEv = idx; cam.cameraControl.setExposureCompensationIndex(idx) }
-    }
-
     // ---------------------------------------------------------------- photo + video
-
-    private fun enhance(src: Bitmap, scene: Boolean): Bitmap {
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        Canvas(out).drawBitmap(src, 0f, 0f, Paint().apply { colorFilter = ColorMatrixColorFilter(colorMatrix(1f, scene)) })
-        return out
-    }
 
     private fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(java.util.Date())
 
     private fun takePhoto() {
         val ic = imageCapture ?: return
-        val enhanceIt = aiOn
-        val sceneShot = sceneMode
         ic.takePicture(exec, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
                 try {
                     var bmp = image.toBitmap()
                     val m = Matrix().apply { postRotate(image.imageInfo.rotationDegrees.toFloat()) }
                     bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-                    if (enhanceIt) bmp = enhance(bmp, sceneShot)
                     val cv = ContentValues().apply {
                         put(MediaStore.Images.Media.DISPLAY_NAME, "IMG_${stamp()}.jpg")
                         put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
